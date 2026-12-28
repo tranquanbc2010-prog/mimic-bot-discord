@@ -69,7 +69,7 @@ PROFILE_UPDATE_THRESHOLD = _parse_int("PROFILE_UPDATE_THRESHOLD", 45, 10)
 DB_PATH = os.getenv("DB_PATH", "mimic_data.db").strip() or "mimic_data.db"
 
 URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
-COMMAND_RE = re.compile(r"^[/!?.$%][a-zA-Z0-9_]+")
+COMMAND_RE = re.compile(r"^(?:/|[mM][!?.$/-]|[!?.$%][a-zA-Z0-9_]+)")
 CUSTOM_EMOJI_RE = re.compile(r"<a?:([a-zA-Z0-9_]+):\d+>")
 WHITESPACE_RE = re.compile(r"\s+")
 
@@ -116,12 +116,27 @@ class MimicStorage:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     user_id INTEGER NOT NULL,
                     content TEXT NOT NULL,
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    discord_message_id INTEGER
                 );
                 """
             )
+            cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "discord_message_id" not in cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN discord_message_id INTEGER;")
+
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_messages_user_id ON messages(user_id, id DESC);"
+                "CREATE INDEX IF NOT EXISTS idx_messages_user_id ON messages(user_id, created_at DESC, id DESC);"
+            )
+            conn.execute(
+                """
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_discord_id
+                ON messages(discord_message_id)
+                WHERE discord_message_id IS NOT NULL;
+                """
             )
             conn.execute(
                 """
@@ -208,6 +223,13 @@ class MimicStorage:
             ).fetchone()
             return bool(row and row["opted_out"])
 
+    def get_opted_out_user_ids(self) -> set[int]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT user_id FROM users WHERE opted_out = 1"
+            ).fetchall()
+            return {int(r["user_id"]) for r in rows}
+
     def toggle_opt_out(self, user_id: int, display_name: str) -> bool:
         """Returns new opted_out state (True = opted out, False = opted in)."""
         with self._conn() as conn:
@@ -227,43 +249,58 @@ class MimicStorage:
             )
             return bool(new_state)
 
+    @staticmethod
+    def _prune_user_messages(conn: sqlite3.Connection, user_id: int, max_messages: int) -> None:
+        conn.execute(
+            """
+            DELETE FROM messages
+            WHERE user_id = ?
+              AND id NOT IN (
+                  SELECT id FROM messages
+                  WHERE user_id = ?
+                  ORDER BY created_at DESC, id DESC
+                  LIMIT ?
+              )
+            """,
+            (user_id, user_id, max_messages),
+        )
+
     def add_message_sliding_window(
-        self, user_id: int, display_name: str, content: str, max_messages: int
+        self,
+        user_id: int,
+        display_name: str,
+        content: str,
+        max_messages: int,
+        discord_message_id: Optional[int] = None,
+        created_at: Optional[float] = None,
     ) -> tuple[int, int]:
         """
         Store a message for user_id and prune old ones beyond max_messages.
         Returns (total_messages_for_user, new_msg_since_profile).
         """
-        now = time.time()
+        ts = created_at if created_at is not None else time.time()
         with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO messages (user_id, content, created_at, discord_message_id)
+                VALUES (?, ?, ?, ?)
+                """,
+                (user_id, content, ts, discord_message_id),
+            )
+            inserted = cur.rowcount > 0
             conn.execute(
                 """
                 INSERT INTO users (user_id, last_display_name, new_msg_since_profile)
-                VALUES (?, ?, 1)
+                VALUES (?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     last_display_name = excluded.last_display_name,
-                    new_msg_since_profile = users.new_msg_since_profile + 1
+                    new_msg_since_profile = users.new_msg_since_profile + ?
                 """,
-                (user_id, display_name),
+                (user_id, display_name, 1 if inserted else 0, 1 if inserted else 0),
             )
-            conn.execute(
-                "INSERT INTO messages (user_id, content, created_at) VALUES (?, ?, ?)",
-                (user_id, content, now),
-            )
-            # Sliding window: delete anything older than the newest `max_messages` rows
-            conn.execute(
-                """
-                DELETE FROM messages
-                WHERE user_id = ?
-                  AND id NOT IN (
-                      SELECT id FROM messages
-                      WHERE user_id = ?
-                      ORDER BY id DESC
-                      LIMIT ?
-                  )
-                """,
-                (user_id, user_id, max_messages),
-            )
+            if inserted:
+                self._prune_user_messages(conn, user_id, max_messages)
+
             count_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM messages WHERE user_id = ?", (user_id,)
             ).fetchone()
@@ -271,6 +308,103 @@ class MimicStorage:
                 "SELECT new_msg_since_profile FROM users WHERE user_id = ?", (user_id,)
             ).fetchone()
             return int(count_row["cnt"]), int(user_row["new_msg_since_profile"])
+
+    def add_scanned_messages_batch(
+        self,
+        items: list[tuple[int, str, str, float, int]],
+        max_messages: int,
+    ) -> int:
+        """
+        Batch-insert scanned historical messages:
+        each item is (user_id, display_name, content, created_at, discord_message_id).
+        Deduplicates by discord_message_id, skips items older than an already-full
+        sliding window, and prunes each user's window to max_messages.
+        Returns total newly inserted messages.
+        """
+        if not items:
+            return 0
+
+        by_user: dict[int, list[tuple[str, str, float, int]]] = {}
+        for user_id, display_name, content, created_at, discord_message_id in items:
+            by_user.setdefault(user_id, []).append(
+                (display_name, content, created_at, discord_message_id)
+            )
+
+        total_inserted = 0
+        with self._conn() as conn:
+            for user_id, user_items in by_user.items():
+                existing_rows = conn.execute(
+                    """
+                    SELECT created_at, discord_message_id
+                    FROM messages
+                    WHERE user_id = ?
+                    """,
+                    (user_id,),
+                ).fetchall()
+                existing_ids = {
+                    int(r["discord_message_id"])
+                    for r in existing_rows
+                    if r["discord_message_id"] is not None
+                }
+                window_full = len(existing_rows) >= max_messages
+                min_existing_ts = (
+                    min(float(r["created_at"]) for r in existing_rows)
+                    if existing_rows
+                    else 0.0
+                )
+
+                # Deduplicate within batch and against DB, keep newest up to max_messages
+                dedup_batch: dict[int, tuple[str, str, float, int]] = {}
+                for display_name, content, created_at, discord_message_id in user_items:
+                    if discord_message_id in existing_ids:
+                        continue
+                    if window_full and created_at <= min_existing_ts:
+                        continue
+                    dedup_batch[discord_message_id] = (
+                        display_name,
+                        content,
+                        created_at,
+                        discord_message_id,
+                    )
+
+                if not dedup_batch:
+                    continue
+
+                candidates = sorted(
+                    dedup_batch.values(),
+                    key=lambda x: (x[2], x[3]),
+                    reverse=True,
+                )[:max_messages]
+
+                added_cnt = 0
+                latest_name = candidates[0][0]
+                for display_name, content, created_at, discord_message_id in reversed(candidates):
+                    cur = conn.execute(
+                        """
+                        INSERT OR IGNORE INTO messages (user_id, content, created_at, discord_message_id)
+                        VALUES (?, ?, ?, ?)
+                        """,
+                        (user_id, content, created_at, discord_message_id),
+                    )
+                    if cur.rowcount > 0:
+                        added_cnt += 1
+                        latest_name = display_name
+
+                if added_cnt > 0:
+                    total_inserted += added_cnt
+                    conn.execute(
+                        """
+                        INSERT INTO users (user_id, last_display_name, new_msg_since_profile)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(user_id) DO UPDATE SET
+                            last_display_name = excluded.last_display_name,
+                            new_msg_since_profile = users.new_msg_since_profile + ?
+                        """,
+                        (user_id, latest_name, added_cnt, added_cnt),
+                    )
+                    self._prune_user_messages(conn, user_id, max_messages)
+
+        return total_inserted
 
     def get_user_info(self, user_id: int) -> Optional[dict]:
         with self._conn() as conn:
@@ -290,7 +424,7 @@ class MimicStorage:
                 """
                 SELECT content FROM messages
                 WHERE user_id = ?
-                ORDER BY id DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT ?
                 """,
                 (user_id, limit),
@@ -774,6 +908,8 @@ class MimicBot(commands.Bot):
                     display_name=display_name,
                     content=cleaned,
                     max_messages=MAX_MESSAGES_PER_USER,
+                    discord_message_id=message.id,
+                    created_at=message.created_at.timestamp(),
                 )
                 if (
                     total_cnt >= MIN_MESSAGES_FOR_PERSONA
@@ -856,7 +992,10 @@ class MimicBot(commands.Bot):
             interaction: discord.Interaction, error: app_commands.AppCommandError
         ) -> None:
             if isinstance(error, app_commands.MissingPermissions):
-                msg = "Bạn cần quyền **Manage Server (Quản lý máy chủ)** để dùng lệnh này."
+                if "administrator" in error.missing_permissions:
+                    msg = "Bạn cần quyền **Administrator (Quản trị viên)** hoặc là chủ server để dùng lệnh này."
+                else:
+                    msg = "Bạn cần quyền **Manage Server (Quản lý máy chủ)** để dùng lệnh này."
             else:
                 logger.exception("Lỗi slash command: %s", error)
                 msg = "Đã xảy ra lỗi khi thực hiện lệnh."
@@ -865,6 +1004,92 @@ class MimicBot(commands.Bot):
                 await interaction.followup.send(msg, ephemeral=True)
             else:
                 await interaction.response.send_message(msg, ephemeral=True)
+
+        @self.tree.command(
+            name="mimic-scan",
+            description="Quét ngược lịch sử tin nhắn trong kênh được phép để nạp dữ liệu nhập vai ngay.",
+        )
+        @app_commands.describe(limit="Số tin nhắn gần nhất cần quét (mặc định 500, tối đa 2000)")
+        @app_commands.checks.has_permissions(administrator=True)
+        async def mimic_scan(
+            interaction: discord.Interaction,
+            limit: app_commands.Range[int, 1, 2000] = 500,
+        ) -> None:
+            channel = interaction.channel
+            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+                await interaction.response.send_message(
+                    "Lệnh này chỉ dùng được trong kênh văn bản hoặc thread của server.",
+                    ephemeral=True,
+                )
+                return
+
+            if channel.id not in self.allowed_channels:
+                await interaction.response.send_message(
+                    f"Kênh {channel.mention} **chưa nằm trong danh sách kênh được phép**.\n"
+                    "Hãy dùng `/mimic-channel` để cho phép kênh này trước khi quét (tránh quét nhầm kênh tài liệu).",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True)
+
+            opted_out_ids = self.storage.get_opted_out_user_ids()
+            scanned_items: list[tuple[int, str, str, float, int]] = []
+
+            try:
+                raw_messages = [m async for m in channel.history(limit=limit)]
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    f"Bot thiếu quyền **Read Message History** tại {channel.mention}.",
+                    ephemeral=True,
+                )
+                return
+            except discord.HTTPException as exc:
+                logger.exception("Lỗi khi quét lịch sử kênh %s: %s", channel.id, exc)
+                await interaction.followup.send(
+                    "Không thể đọc lịch sử kênh từ Discord lúc này, hãy thử lại sau.",
+                    ephemeral=True,
+                )
+                return
+
+            # Iterate oldest -> newest so sliding window & display names reflect latest state
+            for hist_msg in reversed(raw_messages):
+                if hist_msg.author.bot or hist_msg.webhook_id is not None:
+                    continue
+                if hist_msg.type not in (discord.MessageType.default, discord.MessageType.reply):
+                    continue
+                if hist_msg.author.id in opted_out_ids:
+                    continue
+                cleaned = filter_message_for_learning(hist_msg)
+                if not cleaned:
+                    continue
+                scanned_items.append(
+                    (
+                        hist_msg.author.id,
+                        hist_msg.author.display_name,
+                        cleaned,
+                        hist_msg.created_at.timestamp(),
+                        hist_msg.id,
+                    )
+                )
+
+            added_count = self.storage.add_scanned_messages_batch(
+                scanned_items, max_messages=MAX_MESSAGES_PER_USER
+            )
+            eligible_count = len(
+                self.storage.get_eligible_user_ids(MIN_MESSAGES_FOR_PERSONA)
+            )
+
+            # Pick an initial persona immediately if none is active yet
+            if self.get_current_persona_id() is None and eligible_count > 0:
+                await self.ensure_or_rotate_persona(force=False)
+
+            await interaction.followup.send(
+                f"✅ Đã quét xong **{len(raw_messages)}** tin gần nhất tại {channel.mention}:\n"
+                f"• **Tin nhắn mới đã thêm:** {added_count} tin\n"
+                f"• **Thành viên đủ tối thiểu {MIN_MESSAGES_FOR_PERSONA} tin để nhập vai:** {eligible_count} người",
+                ephemeral=True,
+            )
 
         @self.tree.command(
             name="mimic-channel",
