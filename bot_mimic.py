@@ -32,8 +32,34 @@ logger = logging.getLogger("mimic_bot")
 # ---------------------------------------------------------------------------
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+DEFAULT_GEMINI_MODELS = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
+]
 ALLOWED_CHANNEL_IDS_RAW = os.getenv("ALLOWED_CHANNEL_IDS", "").strip()
+
+
+def _parse_model_list() -> list[str]:
+    raw_models = os.getenv("GEMINI_MODELS", "").strip()
+    raw_single = os.getenv("GEMINI_MODEL", "").strip()
+
+    models: list[str] = []
+    if raw_single:
+        models.append(raw_single)
+    if raw_models:
+        for tok in re.split(r"[,\s]+", raw_models):
+            tok = tok.strip()
+            if tok and tok not in models:
+                models.append(tok)
+    for fallback in DEFAULT_GEMINI_MODELS:
+        if fallback not in models:
+            models.append(fallback)
+    return models
+
+
+GEMINI_MODELS = _parse_model_list()
 
 
 def _parse_float(name: str, default: float, min_val: float, max_val: float) -> float:
@@ -583,6 +609,11 @@ class MimicBot(commands.Bot):
         self.allowed_channels: set[int] = self.storage.get_allowed_channels()
 
         self.genai_client = genai.Client(api_key=GEMINI_API_KEY)
+        self.model_candidates: list[str] = list(GEMINI_MODELS)
+        self.active_model: str = self.model_candidates[0]
+        self.disabled_models: set[str] = set()
+        self.model_cooldowns: dict[str, float] = {}
+        self._last_model_discovery_at: float = 0.0
         self.mimic_lock = asyncio.Lock()
         self.profiling_users: set[int] = set()
         self.webhook_cache: dict[int, discord.Webhook] = {}
@@ -735,6 +766,123 @@ class MimicBot(commands.Bot):
     async def before_persona_rotation(self) -> None:
         await self.wait_until_ready()
 
+    @staticmethod
+    def _is_permanent_model_error(exc: Exception) -> bool:
+        code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        if code == 404:
+            return True
+        msg = str(exc).lower()
+        return any(
+            marker in msg
+            for marker in (
+                "404",
+                "not_found",
+                "no longer available",
+                "not found for api version",
+                "not supported for generatecontent",
+            )
+        )
+
+    async def _discover_fallback_models(self) -> list[str]:
+        """Query Gemini API for live flash models if configured candidates fail."""
+        now = time.time()
+        if (now - self._last_model_discovery_at) < 1800:
+            return []
+        self._last_model_discovery_at = now
+        discovered: list[str] = []
+        try:
+            pager = await self.genai_client.aio.models.list()
+            async for m in pager:
+                name = (getattr(m, "name", "") or "").removeprefix("models/")
+                if not name or "gemini" not in name or "flash" not in name:
+                    continue
+                if any(bad in name for bad in ("tts", "image", "audio", "live", "embedding")):
+                    continue
+                actions = getattr(m, "supported_actions", None)
+                if actions is not None and "generateContent" not in actions:
+                    continue
+                if name not in self.model_candidates and name not in self.disabled_models:
+                    discovered.append(name)
+        except Exception as exc:
+            logger.warning("Không thể tự dò danh sách model Gemini: %s", exc)
+            return []
+
+        if discovered:
+            # Prefer newer/lite models first
+            discovered.sort(reverse=True)
+            self.model_candidates.extend(discovered)
+            logger.info("Đã tự dò thêm model Gemini dự phòng: %s", discovered)
+        return discovered
+
+    async def _generate_with_fallback(
+        self,
+        contents: str,
+        config: types.GenerateContentConfig,
+    ) -> Optional[str]:
+        """Try active and fallback Gemini models; switch automatically on errors."""
+        now = time.time()
+        ordered: list[str] = []
+        if self.active_model in self.model_candidates:
+            ordered.append(self.active_model)
+        for m in self.model_candidates:
+            if m not in ordered:
+                ordered.append(m)
+
+        candidates = [
+            m
+            for m in ordered
+            if m not in self.disabled_models and self.model_cooldowns.get(m, 0.0) <= now
+        ]
+
+        # If all models are temporarily on cooldown, still try them in order as a last resort
+        if not candidates:
+            candidates = [m for m in ordered if m not in self.disabled_models]
+
+        if not candidates:
+            await self._discover_fallback_models()
+            candidates = [m for m in self.model_candidates if m not in self.disabled_models]
+
+        tried_discovery = False
+        idx = 0
+        while idx < len(candidates):
+            model_name = candidates[idx]
+            idx += 1
+            try:
+                response = await self.genai_client.aio.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+                text = (response.text or "").strip() if response else ""
+                if self.active_model != model_name:
+                    logger.info("Đã chuyển model Gemini đang dùng sang: %s", model_name)
+                    self.active_model = model_name
+                self.model_cooldowns.pop(model_name, None)
+                return text or None
+            except Exception as exc:
+                if self._is_permanent_model_error(exc):
+                    self.disabled_models.add(model_name)
+                    logger.warning(
+                        "Model '%s' không khả dụng (404/retired), tự động chuyển sang model khác: %s",
+                        model_name,
+                        exc,
+                    )
+                else:
+                    self.model_cooldowns[model_name] = time.time() + 60
+                    logger.warning(
+                        "Model '%s' gặp lỗi tạm thời, thử model dự phòng tiếp theo: %s",
+                        model_name,
+                        exc,
+                    )
+
+                if idx >= len(candidates) and not tried_discovery:
+                    tried_discovery = True
+                    new_models = await self._discover_fallback_models()
+                    candidates.extend(new_models)
+
+        logger.error("Tất cả các model Gemini (%s) đều thất bại.", self.model_candidates)
+        return None
+
     async def update_style_profile(self, user_id: int) -> None:
         if user_id in self.profiling_users:
             return
@@ -759,8 +907,7 @@ class MimicBot(commands.Bot):
                 "4. Giọng điệu và thái độ giao tiếp (nhây, cộc lốc, cà khịa, thân thiện...)."
             )
 
-            response = await self.genai_client.aio.models.generate_content(
-                model=GEMINI_MODEL,
+            profile_text = await self._generate_with_fallback(
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=(
@@ -771,7 +918,6 @@ class MimicBot(commands.Bot):
                     max_output_tokens=300,
                 ),
             )
-            profile_text = (response.text or "").strip() if response else ""
             if profile_text:
                 self.storage.save_style_profile(user_id, profile_text)
                 logger.info("Đã cập nhật Style Profile cho %s (ID: %s)", display_name, user_id)
@@ -817,23 +963,18 @@ class MimicBot(commands.Bot):
             f"Hãy viết 1 câu ngắn tiếp theo mà {persona_name} sẽ nhắn ngay lúc này (chỉ xuất nội dung câu chat, không kèm tên hay ngoặc kép):"
         )
 
-        try:
-            response = await self.genai_client.aio.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    temperature=0.95,
-                    max_output_tokens=120,
-                ),
-            )
-            if not response or not response.text:
-                return None
-            reply = clean_generated_reply(response.text, persona_name)
-            return reply or None
-        except Exception as exc:
-            logger.exception("Lỗi gọi Gemini API khi tạo câu mimic: %s", exc)
+        raw_text = await self._generate_with_fallback(
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                temperature=0.95,
+                max_output_tokens=120,
+            ),
+        )
+        if not raw_text:
             return None
+        reply = clean_generated_reply(raw_text, persona_name)
+        return reply or None
 
     # -----------------------------------------------------------------------
     # Webhook Sending
@@ -1215,6 +1356,11 @@ class MimicBot(commands.Bot):
             embed.add_field(
                 name="Người đủ dữ liệu",
                 value=f"{eligible_count} thành viên (tối thiểu {MIN_MESSAGES_FOR_PERSONA} tin)",
+                inline=True,
+            )
+            embed.add_field(
+                name="Model Gemini",
+                value=f"**{self.active_model}** (dự phòng: {len(self.model_candidates)} model)",
                 inline=True,
             )
             embed.add_field(name="Kênh được phép", value=channels_display, inline=False)
