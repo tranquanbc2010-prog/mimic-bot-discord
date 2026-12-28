@@ -1,0 +1,991 @@
+import asyncio
+import logging
+import os
+import random
+import re
+import sqlite3
+import time
+from contextlib import contextmanager
+from typing import Optional
+
+import discord
+from aiohttp import web
+from discord import app_commands
+from discord.ext import commands, tasks
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+
+load_dotenv()
+
+# ---------------------------------------------------------------------------
+# Logging
+# ---------------------------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("mimic_bot")
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+ALLOWED_CHANNEL_IDS_RAW = os.getenv("ALLOWED_CHANNEL_IDS", "").strip()
+
+
+def _parse_float(name: str, default: float, min_val: float, max_val: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+        return max(min_val, min(max_val, val))
+    except ValueError:
+        logger.warning("Giá trị %s='%s' không hợp lệ, dùng mặc định %s", name, raw, default)
+        return default
+
+
+def _parse_int(name: str, default: int, min_val: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        val = int(raw)
+        return max(min_val, val)
+    except ValueError:
+        logger.warning("Giá trị %s='%s' không hợp lệ, dùng mặc định %s", name, raw, default)
+        return default
+
+
+TRIGGER_CHANCE = _parse_float("TRIGGER_CHANCE", 0.08, 0.0, 1.0)
+COOLDOWN_SECONDS = _parse_int("COOLDOWN_SECONDS", 900, 0)
+ROTATION_HOURS = _parse_int("ROTATION_HOURS", 12, 1)
+MIN_MESSAGES_FOR_PERSONA = _parse_int("MIN_MESSAGES_FOR_PERSONA", 30, 5)
+MAX_MESSAGES_PER_USER = _parse_int("MAX_MESSAGES_PER_USER", 150, 20)
+PROFILE_UPDATE_THRESHOLD = _parse_int("PROFILE_UPDATE_THRESHOLD", 45, 10)
+DB_PATH = os.getenv("DB_PATH", "mimic_data.db").strip() or "mimic_data.db"
+
+URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+COMMAND_RE = re.compile(r"^[/!?.$%][a-zA-Z0-9_]+")
+CUSTOM_EMOJI_RE = re.compile(r"<a?:([a-zA-Z0-9_]+):\d+>")
+WHITESPACE_RE = re.compile(r"\s+")
+
+
+# ---------------------------------------------------------------------------
+# SQLite Storage (Sliding Window + Style Profile + Bot State)
+# ---------------------------------------------------------------------------
+class MimicStorage:
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        db_dir = os.path.dirname(os.path.abspath(db_path))
+        if db_dir and not os.path.exists(db_dir):
+            os.makedirs(db_dir, exist_ok=True)
+        self._init_db()
+
+    @contextmanager
+    def _conn(self):
+        conn = sqlite3.connect(self.db_path, timeout=15)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._conn() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    last_display_name TEXT NOT NULL DEFAULT '',
+                    style_profile TEXT NOT NULL DEFAULT '',
+                    new_msg_since_profile INTEGER NOT NULL DEFAULT 0,
+                    profile_updated_at REAL NOT NULL DEFAULT 0,
+                    opted_out INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS messages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    content TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_user_id ON messages(user_id, id DESC);"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS allowed_channels (
+                    channel_id INTEGER PRIMARY KEY,
+                    added_at REAL NOT NULL
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bot_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                """
+            )
+
+    def get_state(self, key: str, default: str = "") -> str:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT value FROM bot_state WHERE key = ?", (key,)
+            ).fetchone()
+            return row["value"] if row else default
+
+    def set_state(self, key: str, value: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO bot_state (key, value) VALUES (?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                """,
+                (key, str(value)),
+            )
+
+    def sync_env_channels(self, raw_env: str) -> None:
+        last_synced = self.get_state("last_env_channels", "__UNSET__")
+        if raw_env == last_synced:
+            return
+
+        now = time.time()
+        tokens = [t.strip() for t in re.split(r"[,\s]+", raw_env) if t.strip()]
+        parsed_ids: list[int] = []
+        for token in tokens:
+            try:
+                parsed_ids.append(int(token))
+            except ValueError:
+                logger.warning("Bỏ qua channel ID không hợp lệ trong ALLOWED_CHANNEL_IDS: %s", token)
+
+        with self._conn() as conn:
+            for cid in parsed_ids:
+                conn.execute(
+                    "INSERT OR IGNORE INTO allowed_channels (channel_id, added_at) VALUES (?, ?)",
+                    (cid, now),
+                )
+        self.set_state("last_env_channels", raw_env)
+
+    def get_allowed_channels(self) -> set[int]:
+        with self._conn() as conn:
+            rows = conn.execute("SELECT channel_id FROM allowed_channels").fetchall()
+            return {int(r["channel_id"]) for r in rows}
+
+    def toggle_allowed_channel(self, channel_id: int) -> bool:
+        """Returns True if added, False if removed."""
+        with self._conn() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM allowed_channels WHERE channel_id = ?", (channel_id,)
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    "DELETE FROM allowed_channels WHERE channel_id = ?", (channel_id,)
+                )
+                return False
+            conn.execute(
+                "INSERT INTO allowed_channels (channel_id, added_at) VALUES (?, ?)",
+                (channel_id, time.time()),
+            )
+            return True
+
+    def is_opted_out(self, user_id: int) -> bool:
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT opted_out FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            return bool(row and row["opted_out"])
+
+    def toggle_opt_out(self, user_id: int, display_name: str) -> bool:
+        """Returns new opted_out state (True = opted out, False = opted in)."""
+        with self._conn() as conn:
+            row = conn.execute(
+                "SELECT opted_out FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            new_state = 0 if (row and row["opted_out"]) else 1
+            conn.execute(
+                """
+                INSERT INTO users (user_id, last_display_name, opted_out)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    last_display_name = excluded.last_display_name,
+                    opted_out = excluded.opted_out
+                """,
+                (user_id, display_name, new_state),
+            )
+            return bool(new_state)
+
+    def add_message_sliding_window(
+        self, user_id: int, display_name: str, content: str, max_messages: int
+    ) -> tuple[int, int]:
+        """
+        Store a message for user_id and prune old ones beyond max_messages.
+        Returns (total_messages_for_user, new_msg_since_profile).
+        """
+        now = time.time()
+        with self._conn() as conn:
+            conn.execute(
+                """
+                INSERT INTO users (user_id, last_display_name, new_msg_since_profile)
+                VALUES (?, ?, 1)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    last_display_name = excluded.last_display_name,
+                    new_msg_since_profile = users.new_msg_since_profile + 1
+                """,
+                (user_id, display_name),
+            )
+            conn.execute(
+                "INSERT INTO messages (user_id, content, created_at) VALUES (?, ?, ?)",
+                (user_id, content, now),
+            )
+            # Sliding window: delete anything older than the newest `max_messages` rows
+            conn.execute(
+                """
+                DELETE FROM messages
+                WHERE user_id = ?
+                  AND id NOT IN (
+                      SELECT id FROM messages
+                      WHERE user_id = ?
+                      ORDER BY id DESC
+                      LIMIT ?
+                  )
+                """,
+                (user_id, user_id, max_messages),
+            )
+            count_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM messages WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            user_row = conn.execute(
+                "SELECT new_msg_since_profile FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            return int(count_row["cnt"]), int(user_row["new_msg_since_profile"])
+
+    def get_user_info(self, user_id: int) -> Optional[dict]:
+        with self._conn() as conn:
+            row = conn.execute(
+                """
+                SELECT u.*, (SELECT COUNT(*) FROM messages m WHERE m.user_id = u.user_id) AS msg_count
+                FROM users u
+                WHERE u.user_id = ?
+                """,
+                (user_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_user_messages(self, user_id: int, limit: int = 150) -> list[str]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT content FROM messages
+                WHERE user_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+            # Return chronologically (oldest -> newest)
+            return [r["content"] for r in reversed(rows)]
+
+    def save_style_profile(self, user_id: int, profile: str) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                """
+                UPDATE users
+                SET style_profile = ?,
+                    new_msg_since_profile = 0,
+                    profile_updated_at = ?
+                WHERE user_id = ?
+                """,
+                (profile, time.time(), user_id),
+            )
+
+    def get_eligible_user_ids(self, min_messages: int) -> list[int]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT u.user_id
+                FROM users u
+                JOIN messages m ON m.user_id = u.user_id
+                WHERE u.opted_out = 0
+                GROUP BY u.user_id
+                HAVING COUNT(m.id) >= ?
+                """,
+                (min_messages,),
+            ).fetchall()
+            return [int(r["user_id"]) for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# Text Cleaning & Helpers
+# ---------------------------------------------------------------------------
+def clean_discord_text(message: discord.Message) -> str:
+    """Convert raw Discord message into clean readable text for learning/context."""
+    text = message.content or ""
+
+    # Replace user mentions with display names
+    for member in message.mentions:
+        text = re.sub(rf"<@!?{member.id}>", f"@{member.display_name}", text)
+    # Replace channel mentions
+    for ch in message.channel_mentions:
+        text = re.sub(rf"<#{ch.id}>", f"#{ch.name}", text)
+    # Replace role mentions
+    for role in message.role_mentions:
+        text = re.sub(rf"<@&{role.id}>", f"@{role.name}", text)
+
+    # Simplify custom emojis <:name:id> -> :name:
+    text = CUSTOM_EMOJI_RE.sub(r":\1:", text)
+    return WHITESPACE_RE.sub(" ", text).strip()
+
+
+def filter_message_for_learning(message: discord.Message) -> Optional[str]:
+    """Return cleaned message if valid for learning, otherwise None."""
+    cleaned = clean_discord_text(message)
+    if not cleaned:
+        return None
+    if COMMAND_RE.match(cleaned):
+        return None
+
+    # Remove URLs; reject pure-link spam or ultra-short remnants
+    without_urls = WHITESPACE_RE.sub(" ", URL_RE.sub("", cleaned)).strip()
+    if len(without_urls) < 2:
+        return None
+
+    return without_urls[:400]
+
+
+def sanitize_webhook_username(name: str) -> str:
+    """Ensure username complies with Discord webhook naming restrictions."""
+    cleaned = re.sub(r"discord", "disc0rd", name, flags=re.IGNORECASE)
+    cleaned = re.sub(r"clyde", "clyd3", cleaned, flags=re.IGNORECASE)
+    cleaned = cleaned.strip()[:80]
+    return cleaned or "Member"
+
+
+def _strip_wrapping_quotes(text: str) -> str:
+    if len(text) >= 2 and (
+        (text[0] == '"' and text[-1] == '"')
+        or (text[0] == "'" and text[-1] == "'")
+        or (text[0] == "`" and text[-1] == "`")
+    ):
+        return text[1:-1].strip()
+    return text
+
+
+def clean_generated_reply(raw_text: str, persona_name: str) -> str:
+    """Strip unwanted quotes, prefixes, or extra lines from Gemini output."""
+    text = raw_text.strip()
+    # Take first non-empty line if Gemini outputs multiple paragraphs
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    text = _strip_wrapping_quotes(lines[0])
+
+    # Strip accidental "DisplayName: ..." prefix
+    prefix = f"{persona_name}:"
+    if text.lower().startswith(prefix.lower()):
+        text = text[len(prefix):].strip()
+
+    text = _strip_wrapping_quotes(text)
+    return text[:350]
+
+
+# ---------------------------------------------------------------------------
+# Bot Class
+# ---------------------------------------------------------------------------
+class MimicBot(commands.Bot):
+    def __init__(self) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.guilds = True
+
+        super().__init__(command_prefix="!", intents=intents)
+
+        self.storage = MimicStorage(DB_PATH)
+        self.storage.sync_env_channels(ALLOWED_CHANNEL_IDS_RAW)
+        self.allowed_channels: set[int] = self.storage.get_allowed_channels()
+
+        self.genai_client = genai.Client(api_key=GEMINI_API_KEY)
+        self.mimic_lock = asyncio.Lock()
+        self.profiling_users: set[int] = set()
+        self.webhook_cache: dict[int, discord.Webhook] = {}
+        self._web_runner: Optional[web.AppRunner] = None
+
+    async def setup_hook(self) -> None:
+        await self._start_healthcheck_server()
+        self._register_commands()
+        await self.tree.sync()
+        logger.info("Đã đồng bộ Slash Commands.")
+        self.persona_rotation_loop.start()
+
+    async def close(self) -> None:
+        if self.persona_rotation_loop.is_running():
+            self.persona_rotation_loop.cancel()
+        if self._web_runner is not None:
+            await self._web_runner.cleanup()
+        await super().close()
+
+    async def _start_healthcheck_server(self) -> None:
+        """Bind to $PORT if provided (required for Render Web Service)."""
+        port_raw = os.getenv("PORT", "").strip()
+        if not port_raw:
+            return
+        try:
+            port = int(port_raw)
+        except ValueError:
+            logger.warning("PORT='%s' không hợp lệ, bỏ qua healthcheck server.", port_raw)
+            return
+
+        async def handle_health(_request: web.Request) -> web.Response:
+            return web.Response(text="Mimic Bot is running!")
+
+        app = web.Application()
+        app.router.add_get("/", handle_health)
+        app.router.add_get("/health", handle_health)
+        self._web_runner = web.AppRunner(app)
+        await self._web_runner.setup()
+        site = web.TCPSite(self._web_runner, "0.0.0.0", port)
+        await site.start()
+        logger.info("Healthcheck HTTP server đang lắng nghe tại 0.0.0.0:%s", port)
+
+    async def on_ready(self) -> None:
+        logger.info(
+            "Bot đã đăng nhập: %s (ID: %s) | Kênh cho phép: %s | Xác suất: %.0f%% | Cooldown: %ss",
+            self.user,
+            self.user.id if self.user else "?",
+            sorted(self.allowed_channels),
+            TRIGGER_CHANCE * 100,
+            COOLDOWN_SECONDS,
+        )
+        # Ensure an initial persona is chosen if eligible users already exist
+        await self.ensure_or_rotate_persona(force=False)
+
+    # -----------------------------------------------------------------------
+    # Persona Management & Gemini Summarization
+    # -----------------------------------------------------------------------
+    def get_current_persona_id(self) -> Optional[int]:
+        raw = self.storage.get_state("current_persona_user_id", "")
+        if not raw:
+            return None
+        try:
+            return int(raw)
+        except ValueError:
+            return None
+
+    def get_persona_selected_at(self) -> float:
+        raw = self.storage.get_state("persona_selected_at", "0")
+        try:
+            return float(raw)
+        except ValueError:
+            return 0.0
+
+    def get_last_mimic_at(self) -> float:
+        raw = self.storage.get_state("last_mimic_at", "0")
+        try:
+            return float(raw)
+        except ValueError:
+            return 0.0
+
+    async def _resolve_member(self, guild: discord.Guild, user_id: int) -> Optional[discord.Member]:
+        member = guild.get_member(user_id)
+        if member is not None:
+            return member
+        try:
+            return await guild.fetch_member(user_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+
+    async def _is_user_in_any_guild(self, user_id: int) -> bool:
+        if not self.guilds:
+            return True
+        for guild in self.guilds:
+            if await self._resolve_member(guild, user_id) is not None:
+                return True
+        return False
+
+    async def ensure_or_rotate_persona(self, force: bool = False) -> Optional[int]:
+        now = time.time()
+        current_id = self.get_current_persona_id()
+        selected_at = self.get_persona_selected_at()
+        rotation_seconds = ROTATION_HOURS * 3600
+
+        # Validate current persona is still eligible and not opted out
+        if current_id is not None and not force:
+            info = self.storage.get_user_info(current_id)
+            still_valid = (
+                info is not None
+                and not info["opted_out"]
+                and info["msg_count"] >= MIN_MESSAGES_FOR_PERSONA
+                and (now - selected_at) < rotation_seconds
+            )
+            if still_valid:
+                return current_id
+
+        eligible = self.storage.get_eligible_user_ids(MIN_MESSAGES_FOR_PERSONA)
+        if not eligible:
+            if current_id is not None:
+                self.storage.set_state("current_persona_user_id", "")
+            return None
+
+        # Filter to members actually present in at least one guild
+        present_candidates = [uid for uid in eligible if await self._is_user_in_any_guild(uid)]
+        pool = present_candidates or eligible
+
+        if current_id in pool and len(pool) > 1:
+            pool = [uid for uid in pool if uid != current_id]
+
+        chosen_id = random.choice(pool)
+        self.storage.set_state("current_persona_user_id", str(chosen_id))
+        self.storage.set_state("persona_selected_at", str(now))
+
+        info = self.storage.get_user_info(chosen_id)
+        logger.info(
+            "Đã chọn người nhập vai mới: %s (ID: %s)",
+            info["last_display_name"] if info else "?",
+            chosen_id,
+        )
+
+        if info and (not info["style_profile"] or info["new_msg_since_profile"] >= 15):
+            asyncio.create_task(self.update_style_profile(chosen_id))
+
+        return chosen_id
+
+    @tasks.loop(minutes=15)
+    async def persona_rotation_loop(self) -> None:
+        await self.ensure_or_rotate_persona(force=False)
+
+    @persona_rotation_loop.before_loop
+    async def before_persona_rotation(self) -> None:
+        await self.wait_until_ready()
+
+    async def update_style_profile(self, user_id: int) -> None:
+        if user_id in self.profiling_users:
+            return
+        self.profiling_users.add(user_id)
+        try:
+            messages = self.storage.get_user_messages(user_id, limit=MAX_MESSAGES_PER_USER)
+            if len(messages) < 10:
+                return
+
+            info = self.storage.get_user_info(user_id)
+            display_name = info["last_display_name"] if info else str(user_id)
+            sample_block = "\n".join(f"- {m}" for m in messages[-100:])
+
+            prompt = (
+                f"Dưới đây là các tin nhắn gần đây của thành viên '{display_name}' trên Discord:\n"
+                f"{sample_block}\n\n"
+                "Hãy phân tích và tóm tắt ngắn gọn (khoảng 4-6 gạch đầu dòng, tối đa 150 từ) "
+                "Style Profile của người này để mô phỏng chính xác:\n"
+                "1. Cách viết tắt / chính tả / có dấu hay không dấu / viết hoa.\n"
+                "2. Từ lóng, thán từ, câu cửa miệng hay dùng.\n"
+                "3. Emoji, kaomoji hoặc dấu câu đặc trưng.\n"
+                "4. Giọng điệu và thái độ giao tiếp (nhây, cộc lốc, cà khịa, thân thiện...)."
+            )
+
+            response = await self.genai_client.aio.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=(
+                        "Bạn là chuyên gia phân tích văn phong chat tiếng Việt/Anh trên Discord. "
+                        "Chỉ tóm tắt đặc điểm ngôn ngữ thực tế từ dữ liệu, ngắn gọn và súc tích."
+                    ),
+                    temperature=0.3,
+                    max_output_tokens=300,
+                ),
+            )
+            profile_text = (response.text or "").strip() if response else ""
+            if profile_text:
+                self.storage.save_style_profile(user_id, profile_text)
+                logger.info("Đã cập nhật Style Profile cho %s (ID: %s)", display_name, user_id)
+        except Exception as exc:
+            logger.exception("Lỗi khi tóm tắt Style Profile cho %s: %s", user_id, exc)
+        finally:
+            self.profiling_users.discard(user_id)
+
+    async def generate_mimic_reply(
+        self,
+        persona_id: int,
+        persona_name: str,
+        channel_context: list[str],
+    ) -> Optional[str]:
+        info = self.storage.get_user_info(persona_id)
+        if not info:
+            return None
+
+        style_profile = info["style_profile"].strip()
+        if not style_profile:
+            await self.update_style_profile(persona_id)
+            info = self.storage.get_user_info(persona_id)
+            style_profile = (info["style_profile"] if info else "").strip()
+
+        recent_samples = self.storage.get_user_messages(persona_id, limit=10)
+        samples_text = "\n".join(f"- {m}" for m in recent_samples) or "(Chưa có mẫu)"
+        context_text = "\n".join(channel_context) or "(Không có ngữ cảnh)"
+
+        system_instruction = (
+            f"Bạn đang nhập vai hoàn toàn thành viên Discord tên '{persona_name}'. "
+            "TUYỆT ĐỐI KHÔNG đóng vai trợ lý AI, không giải thích, không xin lỗi, không lịch sự kiểu máy móc.\n"
+            "Chỉ trả về DUY NHẤT 1 câu chat ngắn tự nhiên (tối đa 1-2 câu ngắn) để chen vào cuộc trò chuyện hiện tại, "
+            "viết đúng kiểu viết tắt, từ lóng, emoji, dấu câu và giọng điệu của người này."
+        )
+
+        prompt = (
+            f"### Style Profile của {persona_name}:\n"
+            f"{style_profile or '(Suy ra trực tiếp từ các tin nhắn mẫu bên dưới)'}\n\n"
+            f"### 10 tin nhắn mẫu gần nhất của {persona_name}:\n"
+            f"{samples_text}\n\n"
+            "### 8-10 tin nhắn gần nhất trong kênh hiện tại:\n"
+            f"{context_text}\n\n"
+            f"Hãy viết 1 câu ngắn tiếp theo mà {persona_name} sẽ nhắn ngay lúc này (chỉ xuất nội dung câu chat, không kèm tên hay ngoặc kép):"
+        )
+
+        try:
+            response = await self.genai_client.aio.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.95,
+                    max_output_tokens=120,
+                ),
+            )
+            if not response or not response.text:
+                return None
+            reply = clean_generated_reply(response.text, persona_name)
+            return reply or None
+        except Exception as exc:
+            logger.exception("Lỗi gọi Gemini API khi tạo câu mimic: %s", exc)
+            return None
+
+    # -----------------------------------------------------------------------
+    # Webhook Sending
+    # -----------------------------------------------------------------------
+    async def _get_or_create_webhook(
+        self, channel: discord.abc.GuildChannel
+    ) -> Optional[discord.Webhook]:
+        webhook_channel = channel.parent if isinstance(channel, discord.Thread) else channel
+        if not isinstance(webhook_channel, discord.TextChannel):
+            return None
+
+        cached = self.webhook_cache.get(webhook_channel.id)
+        if cached is not None:
+            return cached
+
+        try:
+            webhooks = await webhook_channel.webhooks()
+            for wh in webhooks:
+                if wh.name == "MimicBot Webhook" and wh.token:
+                    self.webhook_cache[webhook_channel.id] = wh
+                    return wh
+
+            wh = await webhook_channel.create_webhook(
+                name="MimicBot Webhook",
+                reason="Mimic Bot gửi tin nhắn nhập vai thành viên",
+            )
+            self.webhook_cache[webhook_channel.id] = wh
+            return wh
+        except discord.Forbidden:
+            logger.error(
+                "Thiếu quyền 'Manage Webhooks' tại kênh #%s (%s). Hãy cấp quyền trong Discord!",
+                webhook_channel.name,
+                webhook_channel.id,
+            )
+            return None
+        except discord.HTTPException as exc:
+            logger.error("Không thể tạo/lấy webhook tại #%s: %s", webhook_channel.name, exc)
+            return None
+
+    async def send_via_webhook(
+        self,
+        channel: discord.TextChannel | discord.Thread,
+        member: discord.Member,
+        content: str,
+    ) -> bool:
+        webhook = await self._get_or_create_webhook(channel)
+        if webhook is None:
+            return False
+
+        username = sanitize_webhook_username(member.display_name)
+        avatar_url = member.display_avatar.url
+        send_kwargs: dict = {
+            "content": content,
+            "username": username,
+            "avatar_url": avatar_url,
+            "allowed_mentions": discord.AllowedMentions.none(),
+        }
+        if isinstance(channel, discord.Thread):
+            send_kwargs["thread"] = channel
+
+        try:
+            await webhook.send(**send_kwargs)
+            return True
+        except discord.NotFound:
+            # Webhook was deleted externally -> invalidate cache and retry once
+            parent_id = channel.parent_id if isinstance(channel, discord.Thread) else channel.id
+            self.webhook_cache.pop(parent_id, None)
+            webhook = await self._get_or_create_webhook(channel)
+            if webhook is None:
+                return False
+            try:
+                await webhook.send(**send_kwargs)
+                return True
+            except discord.HTTPException as exc:
+                logger.error("Lỗi gửi webhook sau khi tạo lại: %s", exc)
+                return False
+        except discord.HTTPException as exc:
+            logger.error("Lỗi khi gửi tin nhắn qua webhook: %s", exc)
+            return False
+
+    # -----------------------------------------------------------------------
+    # Message Listener (Learn + Cooldown + Probability Trigger)
+    # -----------------------------------------------------------------------
+    async def on_message(self, message: discord.Message) -> None:
+        if message.guild is None:
+            return
+        if message.author.bot or message.webhook_id is not None:
+            return
+        if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+            return
+        if message.channel.id not in self.allowed_channels:
+            return
+        if not isinstance(message.channel, (discord.TextChannel, discord.Thread)):
+            return
+
+        # 1. Learn message (respecting opt-out & sliding window)
+        user_id = message.author.id
+        display_name = message.author.display_name
+        if not self.storage.is_opted_out(user_id):
+            cleaned = filter_message_for_learning(message)
+            if cleaned:
+                total_cnt, new_cnt = self.storage.add_message_sliding_window(
+                    user_id=user_id,
+                    display_name=display_name,
+                    content=cleaned,
+                    max_messages=MAX_MESSAGES_PER_USER,
+                )
+                if (
+                    total_cnt >= MIN_MESSAGES_FOR_PERSONA
+                    and new_cnt >= PROFILE_UPDATE_THRESHOLD
+                ):
+                    asyncio.create_task(self.update_style_profile(user_id))
+
+        # 2. Check cooldown & probability trigger
+        now = time.time()
+        if (now - self.get_last_mimic_at()) < COOLDOWN_SECONDS:
+            return
+        if random.random() >= TRIGGER_CHANCE:
+            return
+
+        if self.mimic_lock.locked():
+            return
+
+        async with self.mimic_lock:
+            # Re-check cooldown inside lock to avoid concurrent triggers
+            now = time.time()
+            if (now - self.get_last_mimic_at()) < COOLDOWN_SECONDS:
+                return
+
+            persona_id = await self.ensure_or_rotate_persona(force=False)
+            if persona_id is None:
+                return
+
+            member = await self._resolve_member(message.guild, persona_id)
+            if member is None:
+                # Persona user is not in this guild -> rotate once
+                persona_id = await self.ensure_or_rotate_persona(force=True)
+                if persona_id is None:
+                    return
+                member = await self._resolve_member(message.guild, persona_id)
+                if member is None:
+                    return
+
+            # Gather 8-10 recent messages from the channel as context
+            history_lines: list[str] = []
+            try:
+                recent_msgs = [m async for m in message.channel.history(limit=10)]
+                for hist_msg in reversed(recent_msgs):
+                    if hist_msg.type not in (discord.MessageType.default, discord.MessageType.reply):
+                        continue
+                    txt = clean_discord_text(hist_msg)
+                    if not txt:
+                        continue
+                    history_lines.append(f"{hist_msg.author.display_name}: {txt[:200]}")
+            except discord.Forbidden:
+                logger.warning("Thiếu quyền Read Message History tại kênh %s", message.channel.id)
+                return
+
+            if not history_lines:
+                return
+
+            reply = await self.generate_mimic_reply(
+                persona_id=persona_id,
+                persona_name=member.display_name,
+                channel_context=history_lines[-10:],
+            )
+            if not reply:
+                return
+
+            sent = await self.send_via_webhook(message.channel, member, reply)
+            if sent:
+                self.storage.set_state("last_mimic_at", str(time.time()))
+                logger.info(
+                    "Đã nhập vai '%s' tại #%s: %s",
+                    member.display_name,
+                    message.channel.name,
+                    reply,
+                )
+
+    # -----------------------------------------------------------------------
+    # Slash Commands
+    # -----------------------------------------------------------------------
+    def _register_commands(self) -> None:
+        @self.tree.error
+        async def on_app_command_error(
+            interaction: discord.Interaction, error: app_commands.AppCommandError
+        ) -> None:
+            if isinstance(error, app_commands.MissingPermissions):
+                msg = "Bạn cần quyền **Manage Server (Quản lý máy chủ)** để dùng lệnh này."
+            else:
+                logger.exception("Lỗi slash command: %s", error)
+                msg = "Đã xảy ra lỗi khi thực hiện lệnh."
+
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+
+        @self.tree.command(
+            name="mimic-channel",
+            description="Thêm hoặc bỏ một kênh khỏi danh sách kênh Mimic Bot được phép hoạt động.",
+        )
+        @app_commands.describe(channel="Kênh văn bản muốn bật/tắt Mimic Bot")
+        @app_commands.checks.has_permissions(manage_guild=True)
+        async def mimic_channel(
+            interaction: discord.Interaction, channel: discord.TextChannel
+        ) -> None:
+            added = self.storage.toggle_allowed_channel(channel.id)
+            self.allowed_channels = self.storage.get_allowed_channels()
+
+            action_text = "Đã **THÊM**" if added else "Đã **BỎ**"
+            channels_display = (
+                ", ".join(f"<#{cid}>" for cid in sorted(self.allowed_channels))
+                if self.allowed_channels
+                else "*(Chưa có kênh nào)*"
+            )
+            await interaction.response.send_message(
+                f"{action_text} kênh {channel.mention}.\n"
+                f"**Danh sách kênh được phép hiện tại:** {channels_display}",
+                ephemeral=True,
+            )
+
+        @self.tree.command(
+            name="mimic-status",
+            description="Xem trạng thái nhập vai hiện tại, thời gian cooldown và xác suất.",
+        )
+        @app_commands.checks.has_permissions(manage_guild=True)
+        async def mimic_status(interaction: discord.Interaction) -> None:
+            now = time.time()
+            persona_id = self.get_current_persona_id()
+            persona_label = "Chưa chọn (chưa đủ người có dữ liệu)"
+            if persona_id is not None:
+                info = self.storage.get_user_info(persona_id)
+                member = (
+                    await self._resolve_member(interaction.guild, persona_id)
+                    if interaction.guild
+                    else None
+                )
+                name = (
+                    member.display_name
+                    if member
+                    else (info["last_display_name"] if info else "Không rõ")
+                )
+                msg_count = info["msg_count"] if info else 0
+                persona_label = f"**{name}** (`{persona_id}`) — {msg_count} tin nhắn mẫu"
+
+            elapsed_cd = now - self.get_last_mimic_at()
+            remaining_cd = max(0, int(COOLDOWN_SECONDS - elapsed_cd))
+            if remaining_cd == 0:
+                cooldown_text = "Sẵn sàng ngay (0 phút)"
+            else:
+                mins, secs = divmod(remaining_cd, 60)
+                cooldown_text = f"Còn **{mins} phút {secs} giây**"
+
+            selected_at = self.get_persona_selected_at()
+            if persona_id and selected_at > 0:
+                rot_remaining = max(0, int(ROTATION_HOURS * 3600 - (now - selected_at)))
+                rot_h, rot_rem = divmod(rot_remaining, 3600)
+                rot_m = rot_rem // 60
+                rotation_text = f"Còn {rot_h} giờ {rot_m} phút (chu kỳ {ROTATION_HOURS}h)"
+            else:
+                rotation_text = f"Chu kỳ {ROTATION_HOURS}h"
+
+            eligible_count = len(self.storage.get_eligible_user_ids(MIN_MESSAGES_FOR_PERSONA))
+            channels_display = (
+                ", ".join(f"<#{cid}>" for cid in sorted(self.allowed_channels))
+                if self.allowed_channels
+                else "*(Chưa cấu hình kênh nào)*"
+            )
+
+            embed = discord.Embed(
+                title="🦎 Mimic Bot — Trạng thái hiện tại",
+                color=discord.Color.green(),
+            )
+            embed.add_field(name="Đang nhập vai", value=persona_label, inline=False)
+            embed.add_field(name="Cooldown", value=cooldown_text, inline=True)
+            embed.add_field(
+                name="Xác suất kích hoạt",
+                value=f"**{TRIGGER_CHANCE * 100:.1f}%** (mỗi tin nhắn)",
+                inline=True,
+            )
+            embed.add_field(name="Đổi vai tiếp theo", value=rotation_text, inline=False)
+            embed.add_field(
+                name="Người đủ dữ liệu",
+                value=f"{eligible_count} thành viên (tối thiểu {MIN_MESSAGES_FOR_PERSONA} tin)",
+                inline=True,
+            )
+            embed.add_field(name="Kênh được phép", value=channels_display, inline=False)
+
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+
+        @self.tree.command(
+            name="mimic-optout",
+            description="Tắt hoặc bật việc Mimic Bot học tin nhắn và nhập vai bạn.",
+        )
+        async def mimic_optout(interaction: discord.Interaction) -> None:
+            opted_out = self.storage.toggle_opt_out(
+                interaction.user.id, interaction.user.display_name
+            )
+            if opted_out and self.get_current_persona_id() == interaction.user.id:
+                await self.ensure_or_rotate_persona(force=True)
+
+            if opted_out:
+                msg = "Bạn đã **TẮT** chế độ học tin nhắn. Mimic Bot sẽ không học hay nhập vai bạn nữa."
+            else:
+                msg = "Bạn đã **BẬT** lại chế độ học tin nhắn cho Mimic Bot."
+            await interaction.response.send_message(msg, ephemeral=True)
+
+
+def main() -> None:
+    if not DISCORD_TOKEN:
+        raise SystemExit("Lỗi: Thiếu biến môi trường DISCORD_TOKEN.")
+    if not GEMINI_API_KEY:
+        raise SystemExit("Lỗi: Thiếu biến môi trường GEMINI_API_KEY.")
+
+    bot = MimicBot()
+    bot.run(DISCORD_TOKEN, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()

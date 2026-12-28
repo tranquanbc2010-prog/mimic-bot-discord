@@ -1,0 +1,10 @@
+.env
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+mimic_data.json
+__pycache__/
+*.py[cod]
+.venv/
+venv/
