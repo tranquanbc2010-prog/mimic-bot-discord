@@ -60,6 +60,22 @@ def _parse_int(name: str, default: int, min_val: int) -> int:
         return default
 
 
+def _parse_id_set(name: str, default_ids: set[int]) -> set[int]:
+    ids = set(default_ids)
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return ids
+    for token in re.split(r"[,\s]+", raw):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            ids.add(int(token))
+        except ValueError:
+            logger.warning("Bỏ qua ID không hợp lệ trong %s: %s", name, token)
+    return ids
+
+
 TRIGGER_CHANCE = _parse_float("TRIGGER_CHANCE", 0.08, 0.0, 1.0)
 COOLDOWN_SECONDS = _parse_int("COOLDOWN_SECONDS", 900, 0)
 ROTATION_HOURS = _parse_int("ROTATION_HOURS", 12, 1)
@@ -67,6 +83,7 @@ MIN_MESSAGES_FOR_PERSONA = _parse_int("MIN_MESSAGES_FOR_PERSONA", 30, 5)
 MAX_MESSAGES_PER_USER = _parse_int("MAX_MESSAGES_PER_USER", 150, 20)
 PROFILE_UPDATE_THRESHOLD = _parse_int("PROFILE_UPDATE_THRESHOLD", 45, 10)
 DB_PATH = os.getenv("DB_PATH", "mimic_data.db").strip() or "mimic_data.db"
+ALLOWED_SCAN_USER_IDS = _parse_id_set("ALLOWED_SCAN_USER_IDS", {1567761225943613483})
 
 URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 COMMAND_RE = re.compile(r"^(?:/|[mM][!?.$/-]|[!?.$%][a-zA-Z0-9_]+)")
@@ -535,6 +552,21 @@ def clean_generated_reply(raw_text: str, persona_name: str) -> str:
     return text[:350]
 
 
+def is_scan_authorized(interaction: discord.Interaction) -> bool:
+    """Allow server owner, Administrator, or explicitly whitelisted user IDs."""
+    if interaction.user.id in ALLOWED_SCAN_USER_IDS:
+        return True
+    if interaction.guild is not None:
+        if interaction.guild.owner_id == interaction.user.id:
+            return True
+        if (
+            isinstance(interaction.user, discord.Member)
+            and interaction.user.guild_permissions.administrator
+        ):
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Bot Class
 # ---------------------------------------------------------------------------
@@ -996,6 +1028,11 @@ class MimicBot(commands.Bot):
                     msg = "Bạn cần quyền **Administrator (Quản trị viên)** hoặc là chủ server để dùng lệnh này."
                 else:
                     msg = "Bạn cần quyền **Manage Server (Quản lý máy chủ)** để dùng lệnh này."
+            elif isinstance(error, app_commands.CheckFailure):
+                msg = (
+                    "Bạn không có quyền dùng lệnh này. Chỉ **Chủ server**, thành viên có quyền "
+                    "**Administrator**, hoặc người dùng được cấp phép mới có thể chạy `/mimic-scan`."
+                )
             else:
                 logger.exception("Lỗi slash command: %s", error)
                 msg = "Đã xảy ra lỗi khi thực hiện lệnh."
@@ -1010,7 +1047,7 @@ class MimicBot(commands.Bot):
             description="Quét ngược lịch sử tin nhắn trong kênh được phép để nạp dữ liệu nhập vai ngay.",
         )
         @app_commands.describe(limit="Số tin nhắn gần nhất cần quét (mặc định 500, tối đa 2000)")
-        @app_commands.checks.has_permissions(administrator=True)
+        @app_commands.check(is_scan_authorized)
         async def mimic_scan(
             interaction: discord.Interaction,
             limit: app_commands.Range[int, 1, 2000] = 500,
