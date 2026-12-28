@@ -114,6 +114,9 @@ ALLOWED_SCAN_USER_IDS = _parse_id_set("ALLOWED_SCAN_USER_IDS", {1567761225943613
 URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
 COMMAND_RE = re.compile(r"^(?:/|[mM][!?.$/-]|[!?.$%][a-zA-Z0-9_]+)")
 CUSTOM_EMOJI_RE = re.compile(r"<a?:([a-zA-Z0-9_]+):\d+>")
+BARE_OR_FULL_EMOJI_RE = re.compile(
+    r"(<a?:[a-zA-Z0-9_]+:\d+>)|(?<!\d):([a-zA-Z0-9_]{2,32}):(?!\d)"
+)
 WHITESPACE_RE = re.compile(r"\s+")
 
 
@@ -576,6 +579,30 @@ def clean_generated_reply(raw_text: str, persona_name: str) -> str:
 
     text = _strip_wrapping_quotes(text)
     return text[:350]
+
+
+def resolve_custom_emojis(text: str, guild: Optional[discord.Guild]) -> str:
+    """
+    Replace bare :emoji_name: tokens with server custom emoji format (<:name:id> / <a:name:id>).
+    Preserve already-formatted custom emojis and remove unknown :emoji_name: tokens.
+    """
+    if not text:
+        return ""
+
+    emojis = getattr(guild, "emojis", ()) if guild is not None else ()
+    exact_map = {e.name: e for e in emojis}
+    lower_map = {e.name.lower(): e for e in emojis}
+
+    def _replace(match: re.Match) -> str:
+        full_emoji = match.group(1)
+        if full_emoji:
+            return full_emoji
+        name = match.group(2)
+        emoji = exact_map.get(name) or lower_map.get(name.lower())
+        return str(emoji) if emoji is not None else ""
+
+    resolved = BARE_OR_FULL_EMOJI_RE.sub(_replace, text)
+    return WHITESPACE_RE.sub(" ", resolved).strip()
 
 
 def is_scan_authorized(interaction: discord.Interaction) -> bool:
@@ -1143,6 +1170,10 @@ class MimicBot(commands.Bot):
                 persona_name=member.display_name,
                 channel_context=history_lines[-10:],
             )
+            if not reply:
+                return
+
+            reply = resolve_custom_emojis(reply, message.guild)
             if not reply:
                 return
 
