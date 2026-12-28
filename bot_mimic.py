@@ -6,7 +6,7 @@ import re
 import sqlite3
 import time
 from contextlib import contextmanager
-from typing import Optional
+from typing import Optional, Union
 
 import discord
 from aiohttp import web
@@ -38,7 +38,23 @@ DEFAULT_GEMINI_MODELS = [
     "gemini-3.1-flash-lite",
     "gemini-3-flash-preview",
 ]
-ALLOWED_CHANNEL_IDS_RAW = os.getenv("ALLOWED_CHANNEL_IDS", "").strip()
+EXCLUDED_CHANNEL_IDS_RAW = os.getenv("EXCLUDED_CHANNEL_IDS", "").strip()
+DEFAULT_EXCLUDED_CHANNEL_NAMES = ["kho-quiz"]
+
+
+def _parse_excluded_names() -> list[str]:
+    names: list[str] = list(DEFAULT_EXCLUDED_CHANNEL_NAMES)
+    raw = os.getenv("EXCLUDED_CHANNEL_NAMES", "").strip()
+    if not raw:
+        return names
+    for tok in re.split(r"[,\s]+", raw):
+        cleaned = tok.strip().lstrip("#").lower()
+        if cleaned and cleaned not in names:
+            names.append(cleaned)
+    return names
+
+
+EXCLUDED_CHANNEL_NAMES = _parse_excluded_names()
 
 
 def _parse_model_list() -> list[str]:
@@ -186,7 +202,7 @@ class MimicStorage:
             )
             conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS allowed_channels (
+                CREATE TABLE IF NOT EXISTS excluded_channels (
                     channel_id INTEGER PRIMARY KEY,
                     added_at REAL NOT NULL
                 );
@@ -218,8 +234,8 @@ class MimicStorage:
                 (key, str(value)),
             )
 
-    def sync_env_channels(self, raw_env: str) -> None:
-        last_synced = self.get_state("last_env_channels", "__UNSET__")
+    def sync_env_excluded_channels(self, raw_env: str) -> None:
+        last_synced = self.get_state("last_env_excluded_channels", "__UNSET__")
         if raw_env == last_synced:
             return
 
@@ -230,34 +246,34 @@ class MimicStorage:
             try:
                 parsed_ids.append(int(token))
             except ValueError:
-                logger.warning("Bỏ qua channel ID không hợp lệ trong ALLOWED_CHANNEL_IDS: %s", token)
+                logger.warning("Bỏ qua channel ID không hợp lệ trong EXCLUDED_CHANNEL_IDS: %s", token)
 
         with self._conn() as conn:
             for cid in parsed_ids:
                 conn.execute(
-                    "INSERT OR IGNORE INTO allowed_channels (channel_id, added_at) VALUES (?, ?)",
+                    "INSERT OR IGNORE INTO excluded_channels (channel_id, added_at) VALUES (?, ?)",
                     (cid, now),
                 )
-        self.set_state("last_env_channels", raw_env)
+        self.set_state("last_env_excluded_channels", raw_env)
 
-    def get_allowed_channels(self) -> set[int]:
+    def get_excluded_channels(self) -> set[int]:
         with self._conn() as conn:
-            rows = conn.execute("SELECT channel_id FROM allowed_channels").fetchall()
+            rows = conn.execute("SELECT channel_id FROM excluded_channels").fetchall()
             return {int(r["channel_id"]) for r in rows}
 
-    def toggle_allowed_channel(self, channel_id: int) -> bool:
-        """Returns True if added, False if removed."""
+    def toggle_excluded_channel(self, channel_id: int) -> bool:
+        """Returns True if added to blacklist, False if removed from blacklist."""
         with self._conn() as conn:
             existing = conn.execute(
-                "SELECT 1 FROM allowed_channels WHERE channel_id = ?", (channel_id,)
+                "SELECT 1 FROM excluded_channels WHERE channel_id = ?", (channel_id,)
             ).fetchone()
             if existing:
                 conn.execute(
-                    "DELETE FROM allowed_channels WHERE channel_id = ?", (channel_id,)
+                    "DELETE FROM excluded_channels WHERE channel_id = ?", (channel_id,)
                 )
                 return False
             conn.execute(
-                "INSERT INTO allowed_channels (channel_id, added_at) VALUES (?, ?)",
+                "INSERT INTO excluded_channels (channel_id, added_at) VALUES (?, ?)",
                 (channel_id, time.time()),
             )
             return True
@@ -632,8 +648,8 @@ class MimicBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
 
         self.storage = MimicStorage(DB_PATH)
-        self.storage.sync_env_channels(ALLOWED_CHANNEL_IDS_RAW)
-        self.allowed_channels: set[int] = self.storage.get_allowed_channels()
+        self.storage.sync_env_excluded_channels(EXCLUDED_CHANNEL_IDS_RAW)
+        self.excluded_channels: set[int] = self.storage.get_excluded_channels()
 
         self.genai_client = genai.Client(api_key=GEMINI_API_KEY)
         self.model_candidates: list[str] = list(GEMINI_MODELS)
@@ -685,15 +701,38 @@ class MimicBot(commands.Bot):
 
     async def on_ready(self) -> None:
         logger.info(
-            "Bot đã đăng nhập: %s (ID: %s) | Kênh cho phép: %s | Xác suất: %.0f%% | Cooldown: %ss",
+            "Bot đã đăng nhập: %s (ID: %s) | %s | Xác suất: %.0f%% | Cooldown: %ss",
             self.user,
             self.user.id if self.user else "?",
-            sorted(self.allowed_channels),
+            self._format_excluded_summary(),
             TRIGGER_CHANCE * 100,
             COOLDOWN_SECONDS,
         )
         # Ensure an initial persona is chosen if eligible users already exist
         await self.ensure_or_rotate_persona(force=False)
+
+    def is_channel_excluded(
+        self, channel: discord.abc.GuildChannel | discord.Thread
+    ) -> bool:
+        if channel.id in self.excluded_channels:
+            return True
+        name = (getattr(channel, "name", "") or "").lower()
+        if any(pat in name for pat in EXCLUDED_CHANNEL_NAMES):
+            return True
+        if isinstance(channel, discord.Thread):
+            if channel.parent_id and channel.parent_id in self.excluded_channels:
+                return True
+            if channel.parent is not None:
+                parent_name = (getattr(channel.parent, "name", "") or "").lower()
+                if any(pat in parent_name for pat in EXCLUDED_CHANNEL_NAMES):
+                    return True
+        return False
+
+    def _format_excluded_summary(self) -> str:
+        parts = [f"#{pat}" for pat in EXCLUDED_CHANNEL_NAMES]
+        parts.extend(f"<#{cid}>" for cid in sorted(self.excluded_channels))
+        excluded_text = ", ".join(parts) if parts else "không có"
+        return f"Toàn bộ kênh (trừ: {excluded_text})"
 
     # -----------------------------------------------------------------------
     # Persona Management & Gemini Summarization
@@ -1007,10 +1046,10 @@ class MimicBot(commands.Bot):
     # Webhook Sending
     # -----------------------------------------------------------------------
     async def _get_or_create_webhook(
-        self, channel: discord.abc.GuildChannel
+        self, channel: discord.abc.GuildChannel | discord.Thread
     ) -> Optional[discord.Webhook]:
         webhook_channel = channel.parent if isinstance(channel, discord.Thread) else channel
-        if not isinstance(webhook_channel, discord.TextChannel):
+        if not isinstance(webhook_channel, (discord.TextChannel, discord.VoiceChannel)):
             return None
 
         cached = self.webhook_cache.get(webhook_channel.id)
@@ -1043,7 +1082,7 @@ class MimicBot(commands.Bot):
 
     async def send_via_webhook(
         self,
-        channel: discord.TextChannel | discord.Thread,
+        channel: discord.TextChannel | discord.VoiceChannel | discord.Thread,
         member: discord.Member,
         content: str,
     ) -> bool:
@@ -1092,9 +1131,16 @@ class MimicBot(commands.Bot):
             return
         if message.type not in (discord.MessageType.default, discord.MessageType.reply):
             return
-        if message.channel.id not in self.allowed_channels:
+        if not isinstance(
+            message.channel,
+            (discord.TextChannel, discord.VoiceChannel, discord.Thread),
+        ):
             return
-        if not isinstance(message.channel, (discord.TextChannel, discord.Thread)):
+        if self.is_channel_excluded(message.channel):
+            return
+
+        perms = message.channel.permissions_for(message.guild.me)
+        if not perms.view_channel or not perms.read_message_history:
             return
 
         # 1. Learn message (respecting opt-out & sliding window)
@@ -1117,7 +1163,10 @@ class MimicBot(commands.Bot):
                 ):
                     asyncio.create_task(self.update_style_profile(user_id))
 
-        # 2. Check cooldown & probability trigger
+        # 2. Check permissions to reply, cooldown & probability trigger
+        can_send = perms.send_messages_in_threads if isinstance(message.channel, discord.Thread) else perms.send_messages
+        if not (can_send and perms.manage_webhooks):
+            return
         now = time.time()
         if (now - self.get_last_mimic_at()) < COOLDOWN_SECONDS:
             return
@@ -1216,7 +1265,7 @@ class MimicBot(commands.Bot):
 
         @self.tree.command(
             name="mimic-scan",
-            description="Quét ngược lịch sử tin nhắn trong kênh được phép để nạp dữ liệu nhập vai ngay.",
+            description="Quét ngược lịch sử tin nhắn trong kênh không bị cấm để nạp dữ liệu nhập vai ngay.",
         )
         @app_commands.describe(limit="Số tin nhắn gần nhất cần quét (mặc định 500, tối đa 2000)")
         @app_commands.check(is_scan_authorized)
@@ -1225,17 +1274,18 @@ class MimicBot(commands.Bot):
             limit: app_commands.Range[int, 1, 2000] = 500,
         ) -> None:
             channel = interaction.channel
-            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            if not isinstance(
+                channel, (discord.TextChannel, discord.VoiceChannel, discord.Thread)
+            ):
                 await interaction.response.send_message(
-                    "Lệnh này chỉ dùng được trong kênh văn bản hoặc thread của server.",
+                    "Lệnh này chỉ dùng được trong kênh văn bản, khung chat voice hoặc thread của server.",
                     ephemeral=True,
                 )
                 return
 
-            if channel.id not in self.allowed_channels:
+            if self.is_channel_excluded(channel):
                 await interaction.response.send_message(
-                    f"Kênh {channel.mention} **chưa nằm trong danh sách kênh được phép**.\n"
-                    "Hãy dùng `/mimic-channel` để cho phép kênh này trước khi quét (tránh quét nhầm kênh tài liệu).",
+                    f"Kênh {channel.mention} nằm trong **danh sách bị cấm** nên bot không được phép quét.",
                     ephemeral=True,
                 )
                 return
@@ -1302,25 +1352,25 @@ class MimicBot(commands.Bot):
 
         @self.tree.command(
             name="mimic-channel",
-            description="Thêm hoặc bỏ một kênh khỏi danh sách kênh Mimic Bot được phép hoạt động.",
+            description="Cấm hoặc bỏ cấm một kênh khỏi phạm vi hoạt động của Mimic Bot.",
         )
-        @app_commands.describe(channel="Kênh văn bản muốn bật/tắt Mimic Bot")
+        @app_commands.describe(channel="Kênh văn bản hoặc voice muốn cấm/bỏ cấm Mimic Bot")
         @app_commands.checks.has_permissions(manage_guild=True)
         async def mimic_channel(
-            interaction: discord.Interaction, channel: discord.TextChannel
+            interaction: discord.Interaction,
+            channel: Union[discord.TextChannel, discord.VoiceChannel],
         ) -> None:
-            added = self.storage.toggle_allowed_channel(channel.id)
-            self.allowed_channels = self.storage.get_allowed_channels()
+            excluded = self.storage.toggle_excluded_channel(channel.id)
+            self.excluded_channels = self.storage.get_excluded_channels()
 
-            action_text = "Đã **THÊM**" if added else "Đã **BỎ**"
-            channels_display = (
-                ", ".join(f"<#{cid}>" for cid in sorted(self.allowed_channels))
-                if self.allowed_channels
-                else "*(Chưa có kênh nào)*"
-            )
+            action_text = "Đã **CẤM**" if excluded else "Đã **BỎ CẤM**"
+            note = ""
+            if not excluded and self.is_channel_excluded(channel):
+                note = "\n*(Lưu ý: kênh này vẫn đang bị bỏ qua vì tên khớp từ khóa cấm)*"
+
             await interaction.response.send_message(
-                f"{action_text} kênh {channel.mention}.\n"
-                f"**Danh sách kênh được phép hiện tại:** {channels_display}",
+                f"{action_text} kênh {channel.mention}.{note}\n"
+                f"**Phạm vi hoạt động hiện tại:** {self._format_excluded_summary()}",
                 ephemeral=True,
             )
 
@@ -1366,11 +1416,7 @@ class MimicBot(commands.Bot):
                 rotation_text = f"Chu kỳ {ROTATION_HOURS}h"
 
             eligible_count = len(self.storage.get_eligible_user_ids(MIN_MESSAGES_FOR_PERSONA))
-            channels_display = (
-                ", ".join(f"<#{cid}>" for cid in sorted(self.allowed_channels))
-                if self.allowed_channels
-                else "*(Chưa cấu hình kênh nào)*"
-            )
+            channels_display = self._format_excluded_summary()
 
             embed = discord.Embed(
                 title="🦎 Mimic Bot — Trạng thái hiện tại",
@@ -1394,7 +1440,7 @@ class MimicBot(commands.Bot):
                 value=f"**{self.active_model}** (dự phòng: {len(self.model_candidates)} model)",
                 inline=True,
             )
-            embed.add_field(name="Kênh được phép", value=channels_display, inline=False)
+            embed.add_field(name="Phạm vi kênh", value=channels_display, inline=False)
 
             await interaction.response.send_message(embed=embed, ephemeral=True)
 
